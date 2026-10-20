@@ -166,10 +166,15 @@ Only explicitly included, non-excluded buffers are retained in
                                 (get-buffer buffer)))
                             (window-state-buffers (alist-get 'ws tab)))))))
 
-(defun workspaces--buffer-list (&optional frame)
-  "Return live buffers associated with FRAME's current workspace."
-  (seq-filter #'buffer-live-p
-              (frame-parameter frame 'buffer-list)))
+;;;###autoload
+(defun workspaces-buffer-list (&optional frame)
+  "Return selectable buffers in FRAME's current workspace.
+Include explicitly shared buffers, even if not visited in this tab.
+Excluded buffers take precedence.  FRAME defaults to the selected frame."
+  (seq-filter (lambda (buffer)
+                (and (buffer-live-p buffer)
+                     (workspaces--local-buffer-p buffer frame)))
+              (buffer-list frame)))
 
 (defun workspaces--tab-buffer-alist (&optional frame)
   "Return an alist mapping each workspace on FRAME to its live buffers."
@@ -228,7 +233,7 @@ If BUFFER is nil, remove current buffer."
   (interactive
    (list
     (let ((blst (mapcar (lambda (b) (buffer-name b))
-                        (workspaces--buffer-list))))
+                        (workspaces-buffer-list))))
       ;; Select buffer.
       (read-buffer (format "Remove buffer from `%s' workspace: "
                            (workspaces--current-name))
@@ -244,7 +249,7 @@ The arguments NORECORD and FORCE-SAME-WINDOW are passed to `switch-to-buffer'."
   (interactive
    (list
     (let ((blst (delete (buffer-name)
-                        (mapcar #'buffer-name (workspaces--buffer-list)))))
+                        (mapcar #'buffer-name (workspaces-buffer-list)))))
       (read-buffer
        "Switch to local buffer: " blst nil
        (lambda (b) (member (if (stringp b) b (car b)) blst))))))
@@ -325,7 +330,9 @@ If FRAME is nil, use the current frame."
 
 ;;;;; Close Workspace & Kill Buffers
 (defun workspaces-close (workspace)
-  "Kill all buffers and close current WORKSPACE.
+  "Close WORKSPACE and kill buffers not used by another workspace or frame.
+Explicitly shared buffers are retained.  If killing a buffer is
+cancelled, keep the workspace open.
 With a \\[universal-argument], select a WORKSPACE to close."
   (interactive
    (list (if (equal current-prefix-arg '(4))
@@ -342,12 +349,16 @@ With a \\[universal-argument], select a WORKSPACE to close."
                      (unless (eq entry target)
                        (copy-sequence (cdr entry))))
                    tab-buffers)))
-      (unwind-protect
-          (dolist (buffer (cdr target))
-            (unless (or (workspaces--included-buffer-p buffer)
-                        (memq buffer other-buffers))
-              (kill-buffer buffer)))
-        (tab-bar-close-tab-by-name workspace)))))
+      (dolist (frame (delq (selected-frame) (frame-list)))
+        (dolist (entry (workspaces--tab-buffer-alist frame))
+          (setq other-buffers (append (cdr entry) other-buffers))))
+      (dolist (buffer (cdr target))
+        (unless (or (workspaces--included-buffer-p buffer)
+                    (memq buffer other-buffers))
+          (unless (kill-buffer buffer)
+            (user-error "Buffer retained; workspace remains open: %s"
+                        (buffer-name buffer)))))
+      (tab-bar-close-tab-by-name workspace))))
 
 ;;;;; Open project in workspace.
 (defun workspaces--generate-name (base-name existing-workspaces)
@@ -486,8 +497,6 @@ The keymap should be installed globally under a prefix."
   "C-f" #'workspaces-forget-workspace
   "k"   #'workspaces-kill-buffer
   "C-k" #'workspaces-kill-buffer
-  "l"   #'workspaces-switch
-  "C-l" #'workspaces-switch
   "n"   #'workspaces-rename
   "C-n" #'workspaces-rename
   "o"   #'workspaces-open

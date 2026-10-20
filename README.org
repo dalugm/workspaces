@@ -17,6 +17,11 @@ isolated.
 Buffers named in =workspaces-include-buffers= are intentionally shared
 by all workspaces.  =workspaces-exclude-buffers= takes precedence.
 
+=workspaces-buffer-list= returns the selectable buffers for the current
+workspace (or an optional frame), applying these same sharing and
+exclusion rules.  Completion integrations can use this public function
+instead of inspecting tab state themselves.
+
 * Installation
 
 This is a modified version of the original [[https://github.com/mclear-tools/tabspaces][tabspaces]].
