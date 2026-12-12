@@ -22,6 +22,12 @@ workspace (or an optional frame), applying these same sharing and
 exclusion rules.  Completion integrations can use this public function
 instead of inspecting tab state themselves.
 
+=workspaces-close= closes the current tab.  With =C-u=, select a tab
+by number and name.  Buffers used in other tabs or frames are kept,
+including buried buffers and buffers visible in saved window layouts.
+A tab veto stops cleanup.  If a buffer refuses to close, the tab stays
+open, but buffers already killed are not restored.
+
 * Installation
 
 This is a modified version of the original [[https://github.com/mclear-tools/tabspaces][tabspaces]].

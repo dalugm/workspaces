@@ -2,7 +2,7 @@
 
 ;; Author: Colin McLear <mclear@fastmail.com>
 ;; Maintainer: Mou Tong <mou.tong@qq.com>
-;; Version: 1.1.0
+;; Version: 1.2.0
 ;; Package-Requires: ((emacs "30.1"))
 ;; URL: https://github.com/dalugm/workspaces
 ;; Keywords: convenience, frames
@@ -114,9 +114,12 @@ Only explicitly included, non-excluded buffers are retained in
      (seq-filter #'workspaces--included-buffer-p
                  (frame-parameter nil parameter)))))
 
-(defun workspaces--tab-post-open-function (_tab)
-  "Update buffer list on new tab creation."
-  (workspaces--reset-buffer-list))
+(defun workspaces--tab-post-open-function (tab)
+  "Reset buffers for a new TAB, preserving the initial tab of each frame."
+  ;; `tab-bar-tabs' also runs this hook when populating a frame's first tab.
+  (let ((tabs (frame-parameter nil 'tabs)))
+    (when (and (cdr tabs) (memq tab tabs))
+      (workspaces--reset-buffer-list))))
 
 ;;;; Filter Workspace Buffers
 
@@ -154,17 +157,22 @@ Only explicitly included, non-excluded buffers are retained in
   "Return FRAME's canonical list of tabs."
   (tab-bar-tabs frame))
 
-(defun workspaces--buffers-for-tab (tab &optional frame)
-  "Return live buffers belonging to TAB on FRAME."
-  (seq-filter #'buffer-live-p
-              (if (eq 'current-tab (car tab))
-                  (frame-parameter frame 'buffer-list)
-                (or (alist-get 'wc-bl tab)
-                    (mapcar (lambda (buffer)
-                              (if (bufferp buffer)
-                                  buffer
-                                (get-buffer buffer)))
-                            (window-state-buffers (alist-get 'ws tab)))))))
+(defun workspaces--buffers-for-tab (tab &optional frame live-references-only)
+  "Return buffers used by TAB on FRAME, including windows and buried buffers.
+With LIVE-REFERENCES-ONLY, ignore names in saved window states.  These
+can protect a buffer from deletion but cannot prove that it is the
+same buffer.  Selection uses `workspaces-buffer-list'."
+  (delete-dups
+   (seq-filter
+    #'buffer-live-p
+    (if (eq (car tab) 'current-tab)
+        (append (frame-parameter frame 'buffer-list)
+                (frame-parameter frame 'buried-buffer-list)
+                (mapcar #'window-buffer (window-list frame 'nomini)))
+      (let ((windows (window-state-buffers (alist-get 'ws tab))))
+        (append (alist-get 'wc-bl tab)
+                (alist-get 'wc-bbl tab)
+                (if live-references-only windows (mapcar #'get-buffer windows))))))))
 
 ;;;###autoload
 (defun workspaces-buffer-list (&optional frame)
@@ -176,12 +184,28 @@ Excluded buffers take precedence.  FRAME defaults to the selected frame."
                      (workspaces--local-buffer-p buffer frame)))
               (buffer-list frame)))
 
-(defun workspaces--tab-buffer-alist (&optional frame)
-  "Return an alist mapping each workspace on FRAME to its live buffers."
-  (mapcar (lambda (tab)
-            (cons (alist-get 'name tab)
-                  (workspaces--buffers-for-tab tab frame)))
-          (workspaces--tabs frame)))
+(defun workspaces--read-tab (prompt tabs)
+  "Read one of TABS with PROMPT, distinguishing tabs with the same name."
+  (let* ((all (workspaces--tabs))
+         (choices
+          (mapcar (lambda (tab)
+                    (cons (format "%d: %s" (workspaces--tab-number tab all)
+                                  (alist-get 'name tab))
+                          tab))
+                  tabs)))
+    (or (cdr (assoc (completing-read prompt choices nil t) choices))
+        (user-error "No workspace selected"))))
+
+(defun workspaces--tab-number (tab &optional tabs)
+  "Return the one-based position of TAB in TABS or the current tab list."
+  (if-let* ((index (seq-position (or tabs (workspaces--tabs)) tab #'eq)))
+      (1+ index)
+    (user-error "Workspace no longer exists")))
+
+(defun workspaces--named-tabs (name)
+  "Return the tabs named NAME."
+  (seq-filter (lambda (tab) (equal name (alist-get 'name tab)))
+              (workspaces--tabs)))
 
 ;;;; Project Workspace Helper Functions
 
@@ -192,9 +216,7 @@ Excluded buffers take precedence.  FRAME defaults to the selected frame."
 
 (defun workspaces--current-name ()
   "Return the name of the current workspace."
-  (alist-get 'name
-             (seq-find (lambda (tab) (eq (car tab) 'current-tab))
-                       (workspaces--tabs))))
+  (alist-get 'name (assq 'current-tab (workspaces--tabs))))
 
 (defun workspaces--list ()
   "Return a list of `tab-bar' tabs/workspaces."
@@ -208,7 +230,8 @@ Excluded buffers take precedence.  FRAME defaults to the selected frame."
 (defun workspaces--kill-buffer (&optional buffer)
   "Bury and remove BUFFER from current workspace.
 If BUFFER is nil, remove current buffer."
-  (let ((buffer (get-buffer (or buffer (current-buffer)))))
+  (let ((buffer (or (get-buffer (or buffer (current-buffer)))
+                    (user-error "Unknown buffer: %s" buffer))))
     (cond
      ((eq buffer (window-buffer (selected-window)))
       (if (one-window-p t)
@@ -232,9 +255,7 @@ If BUFFER is nil, remove current buffer."
   "Remove selected BUFFER from frame's buffer list."
   (interactive
    (list
-    (let ((blst (mapcar (lambda (b) (buffer-name b))
-                        (workspaces-buffer-list))))
-      ;; Select buffer.
+    (let ((blst (mapcar #'buffer-name (workspaces-buffer-list))))
       (read-buffer (format "Remove buffer from `%s' workspace: "
                            (workspaces--current-name))
                    nil t
@@ -250,17 +271,16 @@ The arguments NORECORD and FORCE-SAME-WINDOW are passed to `switch-to-buffer'."
    (list
     (let ((blst (delete (buffer-name)
                         (mapcar #'buffer-name (workspaces-buffer-list)))))
+      (unless blst (user-error "No other buffer in this workspace"))
       (read-buffer
-       "Switch to local buffer: " blst nil
+       "Switch to local buffer: " blst t
        (lambda (b) (member (if (stringp b) b (car b)) blst))))))
   (switch-to-buffer buffer norecord force-same-window))
 
-(defun workspaces--buffer-tabs (buffer &optional frame)
-  "Return names of workspaces on FRAME that contain BUFFER."
-  (when-let* ((buffer (and buffer (get-buffer buffer))))
-    (seq-keep (lambda (entry)
-                (and (memq buffer (cdr entry)) (car entry)))
-              (workspaces--tab-buffer-alist frame))))
+(defun workspaces--buffer-tabs (buffer)
+  "Return the tabs on this frame that use BUFFER."
+  (seq-filter (lambda (tab) (memq buffer (workspaces--buffers-for-tab tab)))
+              (workspaces--tabs)))
 
 (defun workspaces-switch-buffer-and-tab (buffer &optional norecord force-same-window)
   "Switch to BUFFER and its workspace, or create BUFFER.
@@ -274,26 +294,17 @@ passed to `switch-to-buffer'."
        "Switch to tab for buffer: " blst nil
        (lambda (b) (member (if (stringp b) b (car b)) blst))))))
 
-  (let* ((live-buffer (get-buffer buffer))
-         (buffer-tabs (workspaces--buffer-tabs live-buffer)))
-    (cond
-     ;; Buffer belongs to exactly one workspace.
-     ((and live-buffer (length= buffer-tabs 1))
-      (tab-bar-switch-to-tab (car buffer-tabs))
-      (workspaces-switch-to-buffer buffer norecord force-same-window))
-     ;; Buffer is shared by multiple workspaces.
-     ((and live-buffer (length> buffer-tabs 1))
-      (tab-bar-switch-to-tab (completing-read "Select tab: " buffer-tabs))
-      (workspaces-switch-to-buffer buffer norecord force-same-window))
-     ;; Buffer exists but is not assigned to any workspace.
-     (live-buffer
-      (workspaces-switch-to-buffer buffer norecord force-same-window))
-     ;; Buffer does not exist.
-     ((yes-or-no-p "Buffer not found -- create a new workspace with buffer?")
-      (switch-to-buffer-other-tab buffer))
-     ;; Create the buffer in the current workspace.
-     (t
-      (switch-to-buffer buffer norecord force-same-window)))))
+  (if-let* ((live-buffer (get-buffer buffer)))
+      (progn
+        (when-let* ((tabs (workspaces--buffer-tabs live-buffer))
+                    (tab (if (cdr tabs)
+                             (workspaces--read-tab "Select tab: " tabs)
+                           (car tabs))))
+          (tab-bar-select-tab (workspaces--tab-number tab)))
+        (workspaces-switch-to-buffer buffer norecord force-same-window))
+    (if (yes-or-no-p "Buffer not found -- create a new workspace with buffer?")
+        (switch-to-buffer-other-tab buffer)
+      (switch-to-buffer buffer norecord force-same-window))))
 
 (defun workspaces-clear-buffers (&optional frame)
   "Clear the workspace's buffer list, except for the current buffer.
@@ -312,14 +323,16 @@ If FRAME is nil, use the current frame."
 ;;;###autoload
 (defun workspaces-switch (&optional workspace)
   "Switch to WORKSPACE, or create it when it does not exist."
-  (interactive
-   (list (if-let* ((tabs (workspaces--list)))
-             (completing-read "Select or create workspace: " tabs)
-           (completing-read "Workspace name: " nil))))
-  (if (member workspace (workspaces--list))
-      (tab-bar-switch-to-tab workspace)
-    (tab-new)
-    (tab-rename workspace)))
+  (interactive (list (completing-read "Select or create workspace: "
+                                     (workspaces--list))))
+  (if-let* ((matches (workspaces--named-tabs workspace)))
+      (tab-bar-select-tab
+       (workspaces--tab-number
+        (if (cdr matches)
+            (workspaces--read-tab "Select workspace: " matches)
+          (car matches))))
+    (tab-bar-new-tab)
+    (tab-bar-rename-tab workspace)))
 
 ;;;;; Forget Workspace
 (defalias 'workspaces-forget-workspace #'project-forget-project)
@@ -329,36 +342,60 @@ If FRAME is nil, use the current frame."
 (defalias 'workspaces-rename #'tab-bar-rename-tab)
 
 ;;;;; Close Workspace & Kill Buffers
-(defun workspaces-close (workspace)
-  "Close WORKSPACE and kill buffers not used by another workspace or frame.
-Explicitly shared buffers are retained.  If killing a buffer is
-cancelled, keep the workspace open.
-With a \\[universal-argument], select a WORKSPACE to close."
+(defun workspaces--kill-exclusive-buffers (target)
+  "Kill buffers used only by TARGET on the selected frame."
+  (let ((candidates (workspaces--buffers-for-tab target nil t))
+        (protected (make-hash-table :test #'eq)))
+    (dolist (frame (frame-list))
+      ;; Reading an uninitialized frame with `tab-bar-tabs' creates a tab.
+      (dolist (tab (or (frame-parameter frame 'tabs) '((current-tab))))
+        (unless (and (eq frame (selected-frame)) (eq tab target))
+          (dolist (buffer (workspaces--buffers-for-tab tab frame))
+            (puthash buffer t protected)))))
+    ;; Killing a base buffer also kills all its indirect buffers.
+    (dolist (buffer (buffer-list))
+      (when-let* ((base (buffer-base-buffer buffer)))
+        (when (or (gethash buffer protected)
+                  (workspaces--included-buffer-p buffer)
+                  (not (memq buffer candidates)))
+          (puthash base t protected))))
+    (dolist (buffer candidates)
+      (when (and (buffer-live-p buffer)
+                 (not (workspaces--included-buffer-p buffer))
+                 (not (gethash buffer protected))
+                 (not (kill-buffer buffer)))
+        (user-error "Buffer retained; workspace remains open: %s"
+                    (buffer-name buffer))))))
+
+(defun workspaces-close (&optional workspace)
+  "Close WORKSPACE and kill its exclusive buffers.
+WORKSPACE is a unique tab name, a tab, or nil for the current tab.
+With a \\[universal-argument], choose a tab by number and name.
+A veto prevents cleanup.  If a buffer refuses to be killed, leave
+the workspace open."
   (interactive
-   (list (if (equal current-prefix-arg '(4))
-             (completing-read "Close workspace: " (workspaces--list))
-           (workspaces--current-name))))
-  (let* ((tab-buffers (workspaces--tab-buffer-alist))
-         (target (assoc-string workspace tab-buffers)))
-    (unless target
-      (user-error "Unknown workspace: %s" workspace))
-    (when (length= tab-buffers 1)
+   (list (when (equal current-prefix-arg '(4))
+           (workspaces--read-tab "Close workspace: " (workspaces--tabs)))))
+  (let* ((tabs (workspaces--tabs))
+         (target
+          (cond
+           ((null workspace) (assq 'current-tab tabs))
+           ((consp workspace) workspace)
+           (t
+            (pcase (workspaces--named-tabs workspace)
+              (`(,tab) tab)
+              ('nil (user-error "Unknown workspace: %s" workspace))
+              (_ (user-error "Ambiguous workspace name: %s" workspace)))))))
+    (when (length= tabs 1)
       (user-error "Attempt to close the sole workspace"))
-    (let ((other-buffers
-           (mapcan (lambda (entry)
-                     (unless (eq entry target)
-                       (copy-sequence (cdr entry))))
-                   tab-buffers)))
-      (dolist (frame (delq (selected-frame) (frame-list)))
-        (dolist (entry (workspaces--tab-buffer-alist frame))
-          (setq other-buffers (append (cdr entry) other-buffers))))
-      (dolist (buffer (cdr target))
-        (unless (or (workspaces--included-buffer-p buffer)
-                    (memq buffer other-buffers))
-          (unless (kill-buffer buffer)
-            (user-error "Buffer retained; workspace remains open: %s"
-                        (buffer-name buffer)))))
-      (tab-bar-close-tab-by-name workspace))))
+    ;; Tab bar runs these hooks only after a close has been approved.
+    ;; Capture the position before killing a buffer can rename the tab.
+    (let ((tab-bar-tab-pre-close-functions
+           (append tab-bar-tab-pre-close-functions
+                   (list (lambda (tab _last)
+                           (when (eq tab target)
+                             (workspaces--kill-exclusive-buffers tab)))))))
+      (tab-bar-close-tab (workspaces--tab-number target)))))
 
 ;;;;; Open project in workspace.
 (defun workspaces--generate-name (base-name existing-workspaces)
@@ -406,6 +443,26 @@ It's also possible to enter an arbitrary directory not in the list."
        (file-truename directory)
      (abbreviate-file-name (expand-file-name directory)))))
 
+(defun workspaces--setup-project-vc (directory)
+  "Open version control for DIRECTORY, creating a Git repository if needed."
+  (delete-other-windows)
+  (let ((default-directory directory))
+    (condition-case err
+        (let ((backend (workspaces--vc-backend directory)))
+          (cond
+           ((and (eq backend 'Git) (fboundp 'magit-status-setup-buffer))
+            (magit-status-setup-buffer directory))
+           ((and (not backend) (fboundp 'magit-init))
+            (magit-init directory))
+           (t
+            (unless backend (vc-create-repo 'Git))
+            (split-window)
+            (project-vc-dir)))
+          (other-window 1))
+      (error
+       (message "Failed to initialize version control in %s: %s"
+                directory (error-message-string err))))))
+
 ;;;###autoload
 (defun workspaces-open (&optional project prefix)
   "Open PROJECT and its workspace with a descriptive name.
@@ -414,76 +471,18 @@ With universal argument PREFIX, always create a new workspace."
   (interactive
    (list (workspaces--prompt-project-dir) current-prefix-arg))
   (let* ((project-switch-commands workspaces-project-switch-commands)
-         (project-directory (workspaces--normalize-directory project))
-         (known-projects
-          (mapcar #'workspaces--normalize-directory
-                  (project-known-project-roots)))
-         (existing-workspaces (workspaces--list))
-         (workspace-name
-          (if (member project-directory existing-workspaces)
-              project-directory
-            (workspaces--generate-name project-directory
-                                       existing-workspaces)))
-         (known-project (member project-directory known-projects))
-         (create-workspace (or prefix
-                               (not (member workspace-name
-                                            existing-workspaces)))))
-    (cond
-     ;; If there is no workspace nor project, create both.
-     ((not known-project)
-      (tab-bar-new-tab)
-      (tab-bar-rename-tab workspace-name)
-      (delete-other-windows)
-      ;; Git initialized if not version controlled.
-      (let ((default-directory project-directory))
-        (condition-case err
-            (if (workspaces--vc-backend project-directory)
-                (if (fboundp 'magit-status-setup-buffer)
-                    (magit-status-setup-buffer project-directory)
-                  ;; Keep one vc buffer window and one workspace buffer window.
-                  (split-window)
-                  (project-vc-dir))
-              (if (fboundp 'magit-init)
-                  (magit-init project-directory)
-                (vc-create-repo 'Git)
-                ;; Keep one vc buffer window and one workspace buffer window.
-                (split-window)
-                (project-vc-dir)))
-          (error
-           (message "Failed to initialize version control in %s: %s"
-                    project-directory (error-message-string err)))))
-      ;; Switch to workspace buffer window.
-      (other-window 1)
-      (project-switch-project project-directory)
-      ;; Remember new project.
-      (when-let* ((project (project-current nil project-directory)))
-        (project-remember-project project)))
-
-     ;; If project and workspace exists, but we want a new workspace.
-     ((and known-project
-           (member workspace-name existing-workspaces)
-           create-workspace)
-      (let ((new-workspace-name
-             (workspaces--generate-name workspace-name existing-workspaces)))
-        (tab-bar-new-tab)
-        (tab-bar-rename-tab new-workspace-name)
-        (project-switch-project project-directory)))
-
-     ;; If project and workspace exists.
-     ((and known-project (member workspace-name existing-workspaces))
-      (tab-bar-switch-to-tab workspace-name)
-      (project-switch-project project-directory))
-
-     ;; If project exists, but no corresponding workspace, create a
-     ;; new workspace.
-     (known-project
-      (tab-bar-new-tab)
-      (tab-bar-rename-tab workspace-name)
-      (project-switch-project project-directory))
-
-     (t
-      (message "No project found or created.")
-      nil))))
+         (directory (workspaces--normalize-directory project))
+         (known (seq-some (lambda (root)
+                            (equal directory (workspaces--normalize-directory root)))
+                          (project-known-project-roots))))
+    (workspaces-switch (if (or prefix (not known))
+                           (workspaces--generate-name directory (workspaces--list))
+                         directory))
+    (unless known (workspaces--setup-project-vc directory))
+    (project-switch-project directory)
+    (unless known
+      (when-let* ((project (project-current nil directory)))
+        (project-remember-project project)))))
 
 ;;;; Define Keymaps
 (defvar-keymap workspaces-prefix-map
