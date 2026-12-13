@@ -240,6 +240,25 @@
         (should (equal visited (list (concat directory "<2>") directory)))
         (should (length= (workspaces--tabs) 3))))))
 
+(ert-deftest workspaces-open-follows-project-command-changes ()
+  (workspaces-test--with-tabs
+    (let ((directory "/tmp/workspaces-project/")
+          (project-switch-commands '((find-file "Find file" ?f)))
+          seen)
+      (cl-letf (((symbol-function 'project-known-project-roots)
+                 (lambda () (list directory)))
+                ((symbol-function 'project-switch-project)
+                 (lambda (_) (setq seen project-switch-commands))))
+        (workspaces-open directory)
+        (should (equal seen project-switch-commands))
+        (setq project-switch-commands '((rgrep "Search" ?g)))
+        (workspaces-open directory)
+        (should (equal seen project-switch-commands))
+        (let ((workspaces-project-switch-commands 'project-dired))
+          (workspaces-open directory)
+          (should (eq seen 'project-dired)))
+        (should (equal project-switch-commands '((rgrep "Search" ?g))))))))
+
 (ert-deftest workspaces-close-preserves-buffers-shared-with-other-tabs ()
   (workspaces-test--with-tabs
     (workspaces-rename "first")

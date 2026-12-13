@@ -2,7 +2,7 @@
 
 ;; Author: Colin McLear <mclear@fastmail.com>
 ;; Maintainer: Mou Tong <mou.tong@qq.com>
-;; Version: 1.2.0
+;; Version: 1.2.1
 ;; Package-Requires: ((emacs "30.1"))
 ;; URL: https://github.com/dalugm/workspaces
 ;; Keywords: convenience, frames
@@ -75,11 +75,11 @@ This is a list of buffer names.  It takes precedence over
   :group 'workspaces
   :type '(repeat string))
 
-(defcustom workspaces-project-switch-commands project-switch-commands
-  "Available commands when switching between projects.
-Change this value if you wish to run a specific command, such as
-`find-file' on project switch.  Otherwise this will default to
-the value of `project-switch-commands'."
+(defcustom workspaces-project-switch-commands nil
+  "Optional override for `project-switch-commands' in `workspaces-open'.
+When nil, use the current value of `project-switch-commands' each time
+a project is opened.  Otherwise, specify a menu or a command symbol
+as described in `project-switch-commands'."
   :group 'workspaces
   :type 'sexp)
 
@@ -470,8 +470,7 @@ It's also possible to enter an arbitrary directory not in the list."
 With universal argument PREFIX, always create a new workspace."
   (interactive
    (list (workspaces--prompt-project-dir) current-prefix-arg))
-  (let* ((project-switch-commands workspaces-project-switch-commands)
-         (directory (workspaces--normalize-directory project))
+  (let* ((directory (workspaces--normalize-directory project))
          (known (seq-some (lambda (root)
                             (equal directory (workspaces--normalize-directory root)))
                           (project-known-project-roots))))
@@ -479,7 +478,9 @@ With universal argument PREFIX, always create a new workspace."
                            (workspaces--generate-name directory (workspaces--list))
                          directory))
     (unless known (workspaces--setup-project-vc directory))
-    (project-switch-project directory)
+    (let ((project-switch-commands (or workspaces-project-switch-commands
+                                       project-switch-commands)))
+      (project-switch-project directory))
     (unless known
       (when-let* ((project (project-current nil directory)))
         (project-remember-project project)))))
